@@ -16,9 +16,9 @@ def init_db():
             email TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'user',
-            is_activate INTEGER NOT NULL DEFAULT 1,
-            failed attempts INTERGER NOT NULL DEFAULT 0,
-            locked_untill TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            failed_attempts INTERGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
