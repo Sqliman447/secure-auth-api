@@ -1,3 +1,4 @@
+import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -8,7 +9,13 @@ from pydantic import BaseModel, EmailStr, Field
 
 from database import init_db, get_connection
 from security import hash_password, verify_password
-from tokens import create_access_token, decode_access_token
+from tokens import (
+    REFRESH_DAYS,
+    create_access_token,
+    create_refresh_token,
+    decode_access_token,
+    hash_token,
+)
 
 app = FastAPI()
 init_db()
@@ -27,6 +34,21 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(max_length=128)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(max_length=200)
+
+
+def issue_refresh_token(conn, user_id, family_id):
+    raw = create_refresh_token()
+    expires = (datetime.now(timezone.utc) + timedelta(days=REFRESH_DAYS)).isoformat()
+    conn.execute(
+        "INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at) "
+        "VALUES (?, ?, ?, ?)",
+        (user_id, hash_token(raw), family_id, expires),
+    )
+    return raw
 
 
 def get_current_user(creds: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -117,11 +139,87 @@ def login(data: LoginRequest):
             "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?",
             (user["id"],),
         )
+        family_id = secrets.token_hex(16)
+        refresh = issue_refresh_token(conn, user["id"], family_id)
         conn.commit()
         return {
             "access_token": create_access_token(user["id"]),
+            "refresh_token": refresh,
             "token_type": "bearer",
         }
+    finally:
+        conn.close()
+
+
+@app.post("/refresh")
+def refresh(data: RefreshRequest):
+    invalid = HTTPException(status_code=401, detail="Invalid refresh token")
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM refresh_tokens WHERE token_hash = ?",
+            (hash_token(data.refresh_token),),
+        ).fetchone()
+
+        if row is None:
+            raise invalid
+        if row["revoked"]:
+            raise invalid
+
+        if row["used"]:
+            # An already-used token came back: possible theft.
+            conn.execute(
+                "UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                (row["family_id"],),
+            )
+            conn.commit()
+            raise invalid
+
+        if datetime.now(timezone.utc) >= datetime.fromisoformat(row["expires_at"]):
+            raise invalid
+
+        user = conn.execute(
+            "SELECT * FROM users WHERE id = ?", (row["user_id"],)
+        ).fetchone()
+        if user is None:
+            raise invalid
+        if not user["is_active"]:
+            conn.execute(
+                "UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                (row["family_id"],),
+            )
+            conn.commit()
+            raise HTTPException(status_code=403, detail="Account disabled")
+
+        conn.execute(
+            "UPDATE refresh_tokens SET used = 1 WHERE id = ?", (row["id"],)
+        )
+        new_refresh = issue_refresh_token(conn, user["id"], row["family_id"])
+        conn.commit()
+        return {
+            "access_token": create_access_token(user["id"]),
+            "refresh_token": new_refresh,
+            "token_type": "bearer",
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/logout")
+def logout(data: RefreshRequest):
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM refresh_tokens WHERE token_hash = ?",
+            (hash_token(data.refresh_token),),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                (row["family_id"],),
+            )
+            conn.commit()
+        return {"message": "Logged out"}
     finally:
         conn.close()
 
