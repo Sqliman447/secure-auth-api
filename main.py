@@ -85,6 +85,12 @@ def get_current_user(creds: HTTPAuthorizationCredentials | None = Depends(bearer
     return user
 
 
+def require_admin(user=Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -303,3 +309,54 @@ def reset_password(data: ResetRequest):
 @app.get("/me")
 def me(user=Depends(get_current_user)):
     return {"email": user["email"], "role": user["role"]}
+
+
+@app.get("/admin/users")
+def list_users(admin=Depends(require_admin)):
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, email, role, is_active, created_at FROM users ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+@app.post("/admin/users/{user_id}/disable")
+def disable_user(user_id: int, admin=Depends(require_admin)):
+    if user_id == admin["id"]:
+        raise HTTPException(
+            status_code=400, detail="You cannot disable your own account"
+        )
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute("UPDATE users SET is_active = 0 WHERE id = ?", (user_id,))
+        conn.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (user_id,)
+        )
+        conn.commit()
+        return {"message": "User disabled"}
+    finally:
+        conn.close()
+
+
+@app.post("/admin/users/{user_id}/enable")
+def enable_user(user_id: int, admin=Depends(require_admin)):
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute("UPDATE users SET is_active = 1 WHERE id = ?", (user_id,))
+        conn.commit()
+        return {"message": "User enabled"}
+    finally:
+        conn.close()
