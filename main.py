@@ -1,3 +1,4 @@
+import os
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -22,8 +23,10 @@ init_db()
 
 bearer = HTTPBearer(auto_error=False)
 
+APP_ENV = os.getenv("APP_ENV", "dev")
 MAX_ATTEMPTS = 5
 LOCK_MINUTES = 1  # we'll change this to 15 before publishing
+RESET_MINUTES = 15
 
 
 class RegisterRequest(BaseModel):
@@ -38,6 +41,15 @@ class LoginRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     refresh_token: str = Field(max_length=200)
+
+
+class ForgotRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetRequest(BaseModel):
+    token: str = Field(max_length=200)
+    new_password: str = Field(min_length=12, max_length=128)
 
 
 def issue_refresh_token(conn, user_id, family_id):
@@ -220,6 +232,70 @@ def logout(data: RefreshRequest):
             )
             conn.commit()
         return {"message": "Logged out"}
+    finally:
+        conn.close()
+
+
+@app.post("/forgot-password")
+def forgot_password(data: ForgotRequest):
+    generic = {"message": "If that email is registered, a reset link has been sent."}
+    conn = get_connection()
+    try:
+        user = conn.execute(
+            "SELECT * FROM users WHERE email = ?", (data.email.lower(),)
+        ).fetchone()
+        if user is None or not user["is_active"]:
+            return generic
+
+        raw = secrets.token_urlsafe(48)
+        expires = (
+            datetime.now(timezone.utc) + timedelta(minutes=RESET_MINUTES)
+        ).isoformat()
+        conn.execute(
+            "UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0",
+            (user["id"],),
+        )
+        conn.execute(
+            "INSERT INTO password_resets (user_id, token_hash, expires_at) "
+            "VALUES (?, ?, ?)",
+            (user["id"], hash_token(raw), expires),
+        )
+        conn.commit()
+        if APP_ENV == "dev":
+            print(f"[DEV ONLY] Reset token for {user['email']}: {raw}", flush=True)
+        return generic
+    finally:
+        conn.close()
+
+
+@app.post("/reset-password")
+def reset_password(data: ResetRequest):
+    invalid = HTTPException(status_code=400, detail="Invalid or expired reset token")
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM password_resets WHERE token_hash = ?",
+            (hash_token(data.token),),
+        ).fetchone()
+        if row is None or row["used"]:
+            raise invalid
+        if datetime.now(timezone.utc) >= datetime.fromisoformat(row["expires_at"]):
+            raise invalid
+
+        conn.execute(
+            "UPDATE users SET password_hash = ?, failed_attempts = 0, "
+            "locked_until = NULL WHERE id = ?",
+            (hash_password(data.new_password), row["user_id"]),
+        )
+        conn.execute(
+            "UPDATE password_resets SET used = 1 WHERE id = ?", (row["id"],)
+        )
+        conn.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?",
+            (row["user_id"],),
+        )
+        conn.commit()
+        return {"message": "Password updated. Please log in again."}
     finally:
         conn.close()
 
