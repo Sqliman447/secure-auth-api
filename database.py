@@ -1,6 +1,7 @@
+import os
 import sqlite3
 
-DB_NAME = "auth.db"
+DB_NAME = os.getenv("AUTH_DB", "auth.db")
 
 
 def get_connection():
