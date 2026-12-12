@@ -25,7 +25,7 @@ bearer = HTTPBearer(auto_error=False)
 
 APP_ENV = os.getenv("APP_ENV", "dev")
 MAX_ATTEMPTS = 5
-LOCK_MINUTES = 1  # we'll change this to 15 before publishing
+LOCK_MINUTES = 15
 RESET_MINUTES = 15
 
 
